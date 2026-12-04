@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 import streamlit as st
+import requests
 from google import genai
 from supabase import create_client
 
@@ -78,6 +79,25 @@ def get_supabase_client():
     if not url or not key:
         return None
     return create_client(url, key)
+
+
+
+def send_to_make(record_id, record):
+    """Send a saved enquiry to Make. A failure here must not undo the DB save."""
+    webhook_url = st.secrets.get("MAKE_WEBHOOK_URL", "")
+    if not webhook_url:
+        return False, "MAKE_WEBHOOK_URL is not configured in Streamlit Secrets."
+
+    payload = {
+        "event": "new_enquiry_saved",
+        "record_id": str(record_id),
+        "enquiry": record,
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    response = requests.post(webhook_url, json=payload, timeout=20)
+    response.raise_for_status()
+    return True, "Make webhook received the enquiry."
 
 
 def normalise_result(result):
@@ -384,10 +404,33 @@ with new_tab:
                     ).execute()
 
                     if saved.data:
+                        saved_record = saved.data[0]
                         st.session_state["bp_result"] = result
                         st.session_state["bp_original"] = enquiry
-                        st.session_state["bp_db_id"] = saved.data[0]["id"]
+                        st.session_state["bp_db_id"] = saved_record["id"]
                         st.success("Analysis complete. Enquiry saved to the cloud database.")
+
+                        # Trigger Make only after Supabase confirms the insert.
+                        try:
+                            make_ok, make_message = send_to_make(
+                                saved_record["id"], saved_record
+                            )
+                            if make_ok:
+                                st.success("Workflow trigger sent to Make successfully.")
+                            else:
+                                st.warning(f"Enquiry saved, but Make was not triggered: {make_message}")
+                        except requests.RequestException as make_exc:
+                            st.warning(
+                                "Enquiry saved in Supabase, but the Make webhook request failed. "
+                                "The database record is safe."
+                            )
+                            st.caption(f"Make detail: {type(make_exc).__name__}: {make_exc}")
+                        except Exception as make_exc:
+                            st.warning(
+                                "Enquiry saved in Supabase, but Make could not be triggered. "
+                                "The database record is safe."
+                            )
+                            st.caption(f"Make detail: {type(make_exc).__name__}: {make_exc}")
                     else:
                         st.error("Analysis completed, but Supabase did not return a saved record.")
             except Exception as exc:
@@ -441,7 +484,7 @@ with about_tab:
 conflict detection, clarification questions, Supabase persistence, enquiry register,
 employee editing, assignment field and persistent status management.
 
-**Not yet included:** Make workflow automation, automatic assignment rules,
+**Included in this version:** Make webhook trigger after a successful Supabase save.\n\n**Not yet included:** Automatic assignment rules,
 email notifications, user login, CRM integration or engineering drawing interpretation.
 
 This is an academic proof of concept. Employees must verify AI-proposed information.
