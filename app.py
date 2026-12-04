@@ -19,6 +19,7 @@ FIELDS = [
     ("special_requirements", "Other requirements"),
     ("enquiry_summary", "Enquiry summary"),
 ]
+LIST_FIELDS = ["missing_information", "ambiguities", "conflicting_information", "clarification_questions"]
 
 INSTRUCTIONS = """
 You are an enquiry-structuring assistant for Bony Polymers, a B2B manufacturer.
@@ -53,6 +54,10 @@ Procurement Team
 """
 
 st.set_page_config(page_title=APP_NAME, page_icon="🏭", layout="wide")
+
+if "bp_analysis_id" not in st.session_state:
+    st.session_state["bp_analysis_id"] = 0
+
 st.markdown("""
 <style>
 .stApp {background:#f7f9fc}
@@ -62,7 +67,12 @@ st.markdown("""
 .bp-banner p {color:#d8e4ee;margin:5px 0 0}
 </style>
 """, unsafe_allow_html=True)
-st.markdown('<div class="bp-banner"><h1>BONY POLYMERS</h1><p>AI Enquiry Structuring & Gap-Flagging Assistant · Cloud Prototype v1</p></div>', unsafe_allow_html=True)
+
+st.markdown(
+    '<div class="bp-banner"><h1>BONY POLYMERS</h1>'
+    '<p>AI Enquiry Structuring & Gap-Flagging Assistant · Cloud Prototype v1</p></div>',
+    unsafe_allow_html=True,
+)
 st.caption("Academic proof of concept. Use fictional or anonymised enquiries only. All AI outputs require employee verification.")
 
 with st.sidebar:
@@ -77,11 +87,26 @@ new_tab, demo_tab, about_tab = st.tabs(["New enquiry", "Demo scenarios", "About"
 
 with new_tab:
     st.subheader("Submit a customer enquiry")
+
     if st.button("Load sample enquiry"):
         st.session_state["bp_enquiry"] = SAMPLE
-    enquiry = st.text_area("Paste the customer email or enquiry", key="bp_enquiry", height=210,
-                           placeholder="Paste enquiry text here...")
+        st.session_state.pop("bp_result", None)
+        st.session_state.pop("bp_original", None)
+        st.session_state.pop("bp_reviewed", None)
+
+    enquiry = st.text_area(
+        "Paste the customer email or enquiry",
+        key="bp_enquiry",
+        height=210,
+        placeholder="Paste enquiry text here...",
+    )
+
     if st.button("Analyse enquiry", type="primary"):
+        # Clear previous results so a failed new request cannot display stale output.
+        st.session_state.pop("bp_result", None)
+        st.session_state.pop("bp_original", None)
+        st.session_state.pop("bp_reviewed", None)
+
         if len(enquiry.strip()) < 20:
             st.warning("Please enter a more detailed enquiry.")
         else:
@@ -97,34 +122,58 @@ with new_tab:
                             contents=INSTRUCTIONS + "\n\nCUSTOMER ENQUIRY:\n" + enquiry,
                             config={"response_mime_type": "application/json", "temperature": 0.1},
                         )
+
+                    if not response.text:
+                        raise ValueError("Gemini returned an empty response.")
+
                     result = json.loads(response.text)
+
                     for key, _ in FIELDS:
-                        result.setdefault(key, "Not provided")
-                    for key in ["missing_information", "ambiguities", "conflicting_information", "clarification_questions"]:
-                        result.setdefault(key, [])
-                        if not isinstance(result[key], list):
-                            result[key] = [str(result[key])]
+                        value = result.get(key, "Not provided")
+                        result[key] = "Not provided" if value is None else str(value)
+
+                    for key in LIST_FIELDS:
+                        value = result.get(key, [])
+                        if value is None:
+                            value = []
+                        elif not isinstance(value, list):
+                            value = [str(value)]
+                        result[key] = [str(item) for item in value]
+
+                    # Incrementing the ID creates fresh widget keys for every analysis.
+                    # This prevents Streamlit from reusing text_input/text_area values
+                    # left over from the previous enquiry.
+                    st.session_state["bp_analysis_id"] += 1
                     st.session_state["bp_result"] = result
                     st.session_state["bp_original"] = enquiry
                     st.success("Analysis complete. Review the proposed extraction.")
+
+            except json.JSONDecodeError:
+                st.error("Gemini returned a response that could not be read as JSON. Please try again.")
             except Exception as exc:
                 st.error("Analysis failed. Check the API key, model name, quota and app logs.")
                 st.caption(f"Technical detail: {type(exc).__name__}: {exc}")
 
     if "bp_result" in st.session_state:
         result = st.session_state["bp_result"]
+        analysis_id = st.session_state["bp_analysis_id"]
+
         st.divider()
         st.subheader("1. Extracted information")
         st.info("AI-proposed values only. Edit and verify them against the original enquiry.")
+
         edited = {}
         left, right = st.columns(2)
+
         for i, (key, label) in enumerate(FIELDS):
+            value = str(result.get(key, "Not provided"))
+            widget_key = f"edit_{analysis_id}_{key}"
             with (left if i % 2 == 0 else right):
-                value = str(result.get(key, "Not provided"))
                 if key in ("enquiry_summary", "special_requirements"):
-                    edited[key] = st.text_area(label, value, key="edit_" + key, height=90)
+                    edited[key] = st.text_area(label, value, key=widget_key, height=90)
                 else:
-                    edited[key] = st.text_input(label, value, key="edit_" + key)
+                    edited[key] = st.text_input(label, value, key=widget_key)
+
         st.subheader("2. Review flags")
         c1, c2 = st.columns(2)
         groups = [
@@ -133,6 +182,7 @@ with new_tab:
             ("Conflicting information", "conflicting_information"),
             ("Suggested clarification questions", "clarification_questions"),
         ]
+
         for i, (label, key) in enumerate(groups):
             with (c1 if i % 2 == 0 else c2):
                 st.markdown("**" + label + "**")
@@ -141,14 +191,17 @@ with new_tab:
                         st.write("• " + str(item))
                 else:
                     st.write("None flagged.")
+
         st.warning("AI does not confirm manufacturing feasibility, select materials, approve drawings or quality requirements, or prepare quotations.")
+
         if st.button("Confirm employee review (demo only)", type="primary"):
             st.session_state["bp_reviewed"] = {
                 "fields": edited,
                 "status": "Employee reviewed (session only)",
-                "original_enquiry": st.session_state.get("bp_original", "")
+                "original_enquiry": st.session_state.get("bp_original", ""),
             }
             st.success("Review marked complete for this browser session. Persistent database storage comes in the next phase.")
+
         if st.session_state.get("bp_reviewed"):
             with st.expander("View reviewed record"):
                 st.json(st.session_state["bp_reviewed"])
@@ -166,6 +219,9 @@ with demo_tab:
             st.write(text)
             if st.button("Use scenario", key="case_" + title):
                 st.session_state["bp_enquiry"] = text
+                st.session_state.pop("bp_result", None)
+                st.session_state.pop("bp_original", None)
+                st.session_state.pop("bp_reviewed", None)
                 st.info("Scenario loaded. Return to New enquiry and analyse it.")
 
 with about_tab:
