@@ -25,7 +25,7 @@ FIELDS = [
     ("enquiry_summary", "Enquiry summary"),
     ("enquiry_category", "AI-suggested enquiry category"),
     ("priority_level", "AI-suggested priority"),
-    ("recommended_department", "AI-suggested department"),
+    ("recommended_product_category", "AI-suggested product category"),
 ]
 
 FLAG_FIELDS = [
@@ -44,6 +44,35 @@ FLAG_LABELS = {
 
 STATUSES = ["Pending", "Under Review", "Completed"]
 
+# Fictional identities for the academic prototype. These .invalid addresses
+# cannot receive email; Make will map each category to a controlled test inbox.
+MANAGER_DIRECTORY = {
+    "Automotive Components": {
+        "name": "Rahul Mehta (Demo Manager)",
+        "email": "rahul.mehta@bony-demo.invalid",
+    },
+    "Railway Friction Products": {
+        "name": "Arjun Malhotra (Demo Manager)",
+        "email": "arjun.malhotra@bony-demo.invalid",
+    },
+    "Industrial Hoses": {
+        "name": "Karan Verma (Demo Manager)",
+        "email": "karan.verma@bony-demo.invalid",
+    },
+    "Injection Moulded Components": {
+        "name": "Neha Kapoor (Demo Manager)",
+        "email": "neha.kapoor@bony-demo.invalid",
+    },
+    "Rubber and Polymer Compounds": {
+        "name": "Vikram Sethi (Demo Manager)",
+        "email": "vikram.sethi@bony-demo.invalid",
+    },
+    "Extruded Products": {
+        "name": "Ananya Sharma (Demo Manager)",
+        "email": "ananya.sharma@bony-demo.invalid",
+    },
+}
+
 INSTRUCTIONS = """
 You are an enquiry-structuring assistant for Bony Polymers, a B2B manufacturer.
 Organise only information explicitly stated in the customer enquiry.
@@ -54,7 +83,7 @@ Return one JSON object with exactly these keys:
 customer_name, customer_contact, product_category, application, dimensions,
 material_requirement, quantity, drawing_or_specification, quality_requirements,
 performance_expectations, special_requirements, enquiry_summary,
-enquiry_category, priority_level, recommended_department,
+enquiry_category, priority_level, recommended_product_category,
 missing_information, ambiguities, conflicting_information, clarification_questions.
 
 For scalar fields not explicitly present, use "Not provided" except the three
@@ -62,17 +91,23 @@ classification fields below. Use exactly one enquiry_category from:
 "Quotation Request", "New Product Development", "Repeat Order", "Sample Request",
 "Technical Clarification", "Quality Complaint", "General Enquiry".
 Use exactly one priority_level: "High", "Medium", or "Low".
-Use exactly one recommended_department: "Sales", "Technical", "Quality",
-"Procurement", or "Management".
+Use exactly one recommended_product_category from this list:
+"Automotive Components", "Railway Friction Products", "Industrial Hoses",
+"Injection Moulded Components", "Rubber and Polymer Compounds",
+"Extruded Products", or "Other / Needs Review".
 
-Classify conservatively using only evidence in the enquiry. High means an explicit
-urgent deadline, production disruption, or serious quality issue is stated. Medium
-means an active quotation, sample, or technical requirement is stated without clear
-urgency. Low means a general enquiry with no immediate deadline or operational issue.
-Do not infer urgency merely because a customer requests a quotation. The department
-is a suggested routing only, not an automatic assignment. If evidence is insufficient,
-choose "General Enquiry", "Low", and "Sales" respectively and explain uncertainty
-in ambiguities if relevant.
+Choose the product category based on the component or product the customer is
+actually enquiring about, using the application and technical details as supporting
+evidence. Do not classify solely from a broad industry mention. If the enquiry
+mentions multiple product types, the product is unclear, or evidence is insufficient,
+choose "Other / Needs Review" and explain the uncertainty in ambiguities.
+Do not invent a product category or force an uncertain enquiry into one of the six.
+
+Classify priority conservatively using only evidence in the enquiry. High means an
+explicit urgent deadline, production disruption, or serious quality issue is stated.
+Medium means an active quotation, sample, or technical requirement is stated without
+clear urgency. Low means a general enquiry with no immediate deadline or operational
+issue. Do not infer urgency merely because a customer requests a quotation.
 
 Use arrays for missing_information, ambiguities, conflicting_information,
 and clarification_questions. Be conservative: not every field is mandatory for
@@ -140,6 +175,15 @@ def normalise_result(result):
         result.setdefault(key, [])
         if not isinstance(result[key], list):
             result[key] = [str(result[key])]
+
+    valid_categories = set(MANAGER_DIRECTORY) | {"Other / Needs Review"}
+    category = result.get("recommended_product_category")
+    if category not in valid_categories:
+        category = "Other / Needs Review"
+        result["ambiguities"].append(
+            "Product category was missing or outside the approved list; manual review is required."
+        )
+    result["recommended_product_category"] = category
     return result
 
 
@@ -151,6 +195,11 @@ def build_database_record(result, original_enquiry):
     record["status"] = "Pending"
     # Retain the legacy field used by the earlier prototype.
     record["review_status"] = "Pending"
+    category = result.get("recommended_product_category", "Other / Needs Review")
+    manager = MANAGER_DIRECTORY.get(category)
+    record["assigned_manager_name"] = manager["name"] if manager else None
+    record["assigned_manager_email"] = manager["email"] if manager else None
+    record["assignment_status"] = "Assigned (Demo)" if manager else "Needs Manual Review"
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     return record
 
@@ -240,7 +289,9 @@ def render_dashboard(db):
             "Quantity": safe_text(record.get("quantity")),
             "Category": safe_text(record.get("enquiry_category")),
             "Priority": safe_text(record.get("priority_level")),
-            "Suggested team": safe_text(record.get("recommended_department")),
+            "Product category": safe_text(record.get("recommended_product_category")),
+            "Assigned manager": safe_text(record.get("assigned_manager_name")),
+            "Assignment": safe_text(record.get("assignment_status")),
             "Status": record.get("status") or "Pending",
             "Date received": created or "Not available",
         })
@@ -470,7 +521,18 @@ with new_tab:
             with (left if index % 2 == 0 else right):
                 st.text_input(label, value=safe_text(result.get(key)), disabled=True)
 
-        st.subheader("2. Review flags")
+        st.subheader("2. Product-based assignment")
+        assigned_category = result.get("recommended_product_category", "Other / Needs Review")
+        assigned_manager = MANAGER_DIRECTORY.get(assigned_category)
+        st.write(f"**Recommended product category:** {assigned_category}")
+        if assigned_manager:
+            st.write(f"**Demo manager:** {assigned_manager['name']}")
+            st.write(f"**Demo manager email:** {assigned_manager['email']}")
+            st.caption("This is a fictional manager identity. Email delivery will use a controlled test inbox configured in Make.")
+        else:
+            st.warning("This enquiry requires manual category review. No manager has been assigned.")
+
+        st.subheader("3. Review flags")
         columns = st.columns(2)
         for index, key in enumerate(FLAG_FIELDS):
             with columns[index % 2]:
@@ -504,12 +566,13 @@ with about_tab:
     st.markdown("""
 **Included:** Gemini enquiry extraction, missing-information and ambiguity flags,
 conflict detection, clarification questions, AI-suggested enquiry category, priority
-and department, Supabase persistence, enquiry register, employee editing, assignment
-field and persistent status management.
+and product category, product-specific demo manager assignment, Supabase persistence,
+enquiry register, employee editing, assignment field and persistent status management.
 
-**Not yet included:** Automatic employee assignment, user login, CRM integration
-or engineering drawing interpretation. New saved enquiries are sent to the connected
-Make webhook, which can trigger the configured email notification scenario.
+**Not yet included:** Live employee contacts, production-grade identity/access controls,
+CRM integration or engineering drawing interpretation. Product-category assignments
+currently use fictional demo manager identities. New saved enquiries are sent to the
+connected Make webhook, which can trigger the configured email notification scenario.
 
 This is an academic proof of concept. Employees must verify AI-proposed information.
 """)
