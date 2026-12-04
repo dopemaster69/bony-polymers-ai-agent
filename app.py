@@ -1,9 +1,10 @@
 import json
 import streamlit as st
 from google import genai
+from supabase import create_client
 
 APP_NAME = "Bony Polymers | Enquiry Intelligence"
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 FIELDS = [
     ("customer_name", "Customer / company name"),
@@ -19,7 +20,13 @@ FIELDS = [
     ("special_requirements", "Other requirements"),
     ("enquiry_summary", "Enquiry summary"),
 ]
-LIST_FIELDS = ["missing_information", "ambiguities", "conflicting_information", "clarification_questions"]
+
+FLAG_FIELDS = [
+    "missing_information",
+    "ambiguities",
+    "conflicting_information",
+    "clarification_questions",
+]
 
 INSTRUCTIONS = """
 You are an enquiry-structuring assistant for Bony Polymers, a B2B manufacturer.
@@ -53,11 +60,32 @@ Regards,
 Procurement Team
 """
 
+def get_supabase_client():
+    """Create a server-side Supabase client using Streamlit Secrets."""
+    url = st.secrets.get("SUPABASE_URL", "")
+    key = st.secrets.get("SUPABASE_KEY", "")
+    if not url or not key:
+        return None
+    return create_client(url, key)
+
+def normalise_result(result):
+    for key, _ in FIELDS:
+        result.setdefault(key, "Not provided")
+    for key in FLAG_FIELDS:
+        result.setdefault(key, [])
+        if not isinstance(result[key], list):
+            result[key] = [str(result[key])]
+    return result
+
+def build_database_record(result, original_enquiry):
+    record = {key: result.get(key, "Not provided") for key, _ in FIELDS}
+    record["original_enquiry"] = original_enquiry
+    for key in FLAG_FIELDS:
+        record[key] = result.get(key, [])
+    record["review_status"] = "Pending"
+    return record
+
 st.set_page_config(page_title=APP_NAME, page_icon="🏭", layout="wide")
-
-if "bp_analysis_id" not in st.session_state:
-    st.session_state["bp_analysis_id"] = 0
-
 st.markdown("""
 <style>
 .stApp {background:#f7f9fc}
@@ -67,32 +95,45 @@ st.markdown("""
 .bp-banner p {color:#d8e4ee;margin:5px 0 0}
 </style>
 """, unsafe_allow_html=True)
-
 st.markdown(
     '<div class="bp-banner"><h1>BONY POLYMERS</h1>'
-    '<p>AI Enquiry Structuring & Gap-Flagging Assistant · Cloud Prototype v1</p></div>',
+    '<p>AI Enquiry Structuring & Gap-Flagging Assistant · Cloud Prototype v2</p></div>',
     unsafe_allow_html=True,
 )
-st.caption("Academic proof of concept. Use fictional or anonymised enquiries only. All AI outputs require employee verification.")
+st.caption(
+    "Academic proof of concept. Use fictional or anonymised enquiries only. "
+    "All AI outputs require employee verification."
+)
 
 with st.sidebar:
     st.subheader("Prototype controls")
     model = st.text_input("Gemini model", value=DEFAULT_MODEL)
-    st.caption("The API key is stored in Streamlit Secrets, not in this code repository.")
+    st.caption("Gemini and Supabase credentials are stored in Streamlit Secrets.")
     st.divider()
     st.markdown("**Human-in-the-loop rule**")
-    st.write("AI organises information. Employees and the technical team make technical and commercial decisions.")
+    st.write(
+        "AI organises information. Employees and the technical team make "
+        "technical and commercial decisions."
+    )
+    st.divider()
+    st.markdown("**Database connection**")
+    try:
+        supabase = get_supabase_client()
+        if supabase:
+            st.success("Supabase credentials detected")
+        else:
+            st.warning("Supabase Secrets not configured")
+    except Exception as exc:
+        supabase = None
+        st.error("Supabase connection setup needs checking.")
+        st.caption(f"{type(exc).__name__}: {exc}")
 
 new_tab, demo_tab, about_tab = st.tabs(["New enquiry", "Demo scenarios", "About"])
 
 with new_tab:
     st.subheader("Submit a customer enquiry")
-
     if st.button("Load sample enquiry"):
         st.session_state["bp_enquiry"] = SAMPLE
-        st.session_state.pop("bp_result", None)
-        st.session_state.pop("bp_original", None)
-        st.session_state.pop("bp_reviewed", None)
 
     enquiry = st.text_area(
         "Paste the customer email or enquiry",
@@ -102,11 +143,6 @@ with new_tab:
     )
 
     if st.button("Analyse enquiry", type="primary"):
-        # Clear previous results so a failed new request cannot display stale output.
-        st.session_state.pop("bp_result", None)
-        st.session_state.pop("bp_original", None)
-        st.session_state.pop("bp_reviewed", None)
-
         if len(enquiry.strip()) < 20:
             st.warning("Please enter a more detailed enquiry.")
         else:
@@ -120,59 +156,52 @@ with new_tab:
                         response = client.models.generate_content(
                             model=model.strip(),
                             contents=INSTRUCTIONS + "\n\nCUSTOMER ENQUIRY:\n" + enquiry,
-                            config={"response_mime_type": "application/json", "temperature": 0.1},
+                            config={
+                                "response_mime_type": "application/json",
+                                "temperature": 0.1,
+                            },
                         )
-
-                    if not response.text:
-                        raise ValueError("Gemini returned an empty response.")
-
-                    result = json.loads(response.text)
-
-                    for key, _ in FIELDS:
-                        value = result.get(key, "Not provided")
-                        result[key] = "Not provided" if value is None else str(value)
-
-                    for key in LIST_FIELDS:
-                        value = result.get(key, [])
-                        if value is None:
-                            value = []
-                        elif not isinstance(value, list):
-                            value = [str(value)]
-                        result[key] = [str(item) for item in value]
-
-                    # Incrementing the ID creates fresh widget keys for every analysis.
-                    # This prevents Streamlit from reusing text_input/text_area values
-                    # left over from the previous enquiry.
-                    st.session_state["bp_analysis_id"] += 1
+                    result = normalise_result(json.loads(response.text))
                     st.session_state["bp_result"] = result
                     st.session_state["bp_original"] = enquiry
-                    st.success("Analysis complete. Review the proposed extraction.")
+                    st.session_state.pop("bp_reviewed", None)
+                    st.session_state.pop("bp_db_id", None)
 
-            except json.JSONDecodeError:
-                st.error("Gemini returned a response that could not be read as JSON. Please try again.")
+                    # Save the original enquiry and AI extraction as a pending record.
+                    try:
+                        db = get_supabase_client()
+                        if db:
+                            saved = db.table("enquiries").insert(
+                                build_database_record(result, enquiry)
+                            ).execute()
+                            if saved.data:
+                                st.session_state["bp_db_id"] = saved.data[0]["id"]
+                                st.success("Analysis complete. Enquiry saved to the cloud database.")
+                            else:
+                                st.warning("Analysis complete, but the database did not return a saved record ID.")
+                        else:
+                            st.warning("Analysis complete. Supabase credentials are not configured, so this enquiry was not saved.")
+                    except Exception as db_exc:
+                        st.warning("Analysis complete, but saving to Supabase failed. The AI result is still available below.")
+                        st.caption(f"Database detail: {type(db_exc).__name__}: {db_exc}")
             except Exception as exc:
-                st.error("Analysis failed. Check the API key, model name, quota and app logs.")
+                st.error("Analysis failed. Check the Gemini API key, model name, quota and app logs.")
                 st.caption(f"Technical detail: {type(exc).__name__}: {exc}")
 
     if "bp_result" in st.session_state:
         result = st.session_state["bp_result"]
-        analysis_id = st.session_state["bp_analysis_id"]
-
         st.divider()
         st.subheader("1. Extracted information")
         st.info("AI-proposed values only. Edit and verify them against the original enquiry.")
-
         edited = {}
         left, right = st.columns(2)
-
         for i, (key, label) in enumerate(FIELDS):
-            value = str(result.get(key, "Not provided"))
-            widget_key = f"edit_{analysis_id}_{key}"
             with (left if i % 2 == 0 else right):
+                value = str(result.get(key, "Not provided"))
                 if key in ("enquiry_summary", "special_requirements"):
-                    edited[key] = st.text_area(label, value, key=widget_key, height=90)
+                    edited[key] = st.text_area(label, value, key="edit_" + key, height=90)
                 else:
-                    edited[key] = st.text_input(label, value, key=widget_key)
+                    edited[key] = st.text_input(label, value, key="edit_" + key)
 
         st.subheader("2. Review flags")
         c1, c2 = st.columns(2)
@@ -182,7 +211,6 @@ with new_tab:
             ("Conflicting information", "conflicting_information"),
             ("Suggested clarification questions", "clarification_questions"),
         ]
-
         for i, (label, key) in enumerate(groups):
             with (c1 if i % 2 == 0 else c2):
                 st.markdown("**" + label + "**")
@@ -192,15 +220,38 @@ with new_tab:
                 else:
                     st.write("None flagged.")
 
-        st.warning("AI does not confirm manufacturing feasibility, select materials, approve drawings or quality requirements, or prepare quotations.")
+        st.warning(
+            "AI does not confirm manufacturing feasibility, select materials, "
+            "approve drawings or quality requirements, or prepare quotations."
+        )
 
-        if st.button("Confirm employee review (demo only)", type="primary"):
-            st.session_state["bp_reviewed"] = {
+        if st.button("Confirm employee review", type="primary"):
+            reviewed_record = {
                 "fields": edited,
-                "status": "Employee reviewed (session only)",
+                "status": "Employee reviewed",
                 "original_enquiry": st.session_state.get("bp_original", ""),
             }
-            st.success("Review marked complete for this browser session. Persistent database storage comes in the next phase.")
+            try:
+                db = get_supabase_client()
+                db_id = st.session_state.get("bp_db_id")
+                if db and db_id:
+                    update_payload = dict(edited)
+                    update_payload["review_status"] = "Reviewed"
+                    update_payload["reviewed_fields"] = edited
+                    update_payload["reviewed_at"] = "now()"
+                    # Use a server timestamp generated by PostgreSQL.
+                    from datetime import datetime, timezone
+                    update_payload["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+                    db.table("enquiries").update(update_payload).eq("id", db_id).execute()
+                    st.session_state["bp_reviewed"] = reviewed_record
+                    st.success("Employee review saved to Supabase.")
+                elif db:
+                    st.error("No database record ID was found for this enquiry. Analyse it again, then confirm review.")
+                else:
+                    st.error("Supabase is not configured. The review could not be saved.")
+            except Exception as db_exc:
+                st.error("The review could not be saved to Supabase.")
+                st.caption(f"Database detail: {type(db_exc).__name__}: {db_exc}")
 
         if st.session_state.get("bp_reviewed"):
             with st.expander("View reviewed record"):
@@ -214,26 +265,27 @@ with demo_tab:
         ("Conflicting enquiry", "The email first states 1,000 pieces per month and later states 1,500 pieces per month."),
         ("Revised requirement", "Customer refers to an earlier enquiry and changes the monthly quantity from 5,000 to 6,000 pieces."),
     ]
-    for title, text in cases:
+    for title, scenario_text in cases:
         with st.expander(title):
-            st.write(text)
+            st.write(scenario_text)
             if st.button("Use scenario", key="case_" + title):
-                st.session_state["bp_enquiry"] = text
-                st.session_state.pop("bp_result", None)
-                st.session_state.pop("bp_original", None)
-                st.session_state.pop("bp_reviewed", None)
+                st.session_state["bp_enquiry"] = scenario_text
                 st.info("Scenario loaded. Return to New enquiry and analyse it.")
 
 with about_tab:
     st.subheader("Prototype scope")
     st.markdown("""
 **Included:** browser interface, Gemini extraction, missing-information and ambiguity
-flags, conflict detection, clarification questions, editable employee review and test cases.
+flags, conflict detection, clarification questions, editable employee review,
+Supabase persistence and test cases.
 
-**Not yet included:** persistent cloud database, user login, automated assignment,
-notifications, reminders, CRM integration or engineering drawing interpretation.
+**Not yet included:** user login, automated assignment, notifications, reminders,
+CRM integration or engineering drawing interpretation.
 
-This version keeps reviewed data in browser session state only. It is not a permanent
-enquiry register. Supabase and Make will be added in later phases.
+Enquiries are saved with a Pending status after AI analysis. Employee-reviewed
+fields and the Reviewed status are saved when an employee confirms the review.
 """)
-    st.info("Use fictional or anonymised data. This is an academic proof of concept, not a production system.")
+    st.info(
+        "Use fictional or anonymised data. This is an academic proof of concept, "
+        "not a production system."
+    )
