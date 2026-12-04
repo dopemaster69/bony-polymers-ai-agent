@@ -1,4 +1,6 @@
 import json
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 import streamlit as st
@@ -98,6 +100,37 @@ def get_supabase_client():
     if not url or not key:
         return None
     return create_client(url, key)
+
+
+def send_to_make(record):
+    """Send a saved Supabase enquiry to the Make custom webhook."""
+    webhook_url = st.secrets.get("MAKE_WEBHOOK_URL", "")
+    if not webhook_url:
+        return False, "MAKE_WEBHOOK_URL is not configured in Streamlit Secrets."
+
+    payload = {
+        "event": "new_enquiry_saved",
+        "record_id": record.get("id"),
+        "enquiry": record,
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+    request = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            response_body = response.read().decode("utf-8", errors="replace")
+            if 200 <= response.status < 300:
+                return True, response_body
+            return False, f"Make returned HTTP {response.status}: {response_body[:300]}"
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return False, f"Make returned HTTP {exc.code}: {detail[:300]}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def normalise_result(result):
@@ -339,7 +372,7 @@ st.caption(
 with st.sidebar:
     st.subheader("Prototype controls")
     model = st.text_input("Gemini model", value=DEFAULT_MODEL)
-    st.caption("Gemini and Supabase credentials are stored in Streamlit Secrets.")
+    st.caption("Gemini, Supabase and Make credentials are stored in Streamlit Secrets.")
     st.divider()
     st.markdown("**Human-in-the-loop rule**")
     st.write(
@@ -407,12 +440,21 @@ with new_tab:
                     ).execute()
 
                     if saved.data:
+                        saved_record = saved.data[0]
                         st.session_state["bp_result"] = result
                         st.session_state["bp_original"] = enquiry
-                        st.session_state["bp_db_id"] = saved.data[0]["id"]
+                        st.session_state["bp_db_id"] = saved_record["id"]
                         st.success("Analysis complete. Enquiry saved to the cloud database.")
+
+                        # Trigger Make only after Supabase confirms the insert.
+                        make_ok, make_detail = send_to_make(saved_record)
+                        if make_ok:
+                            st.success("Make webhook triggered successfully. The enquiry has been passed to the automation workflow.")
+                        else:
+                            st.warning("The enquiry is saved in Supabase, but the Make notification could not be sent.")
+                            st.caption(make_detail)
                     else:
-                        st.error("Analysis completed, but Supabase did not return a saved record.")
+                        st.error("Analysis completed, but Supabase did not return a saved record. Make was not triggered.")
             except Exception as exc:
                 st.error("Analysis or database saving failed.")
                 st.caption(f"Technical detail: {type(exc).__name__}: {exc}")
@@ -466,8 +508,8 @@ and department, Supabase persistence, enquiry register, employee editing, assign
 field and persistent status management.
 
 **Not yet included:** Automatic employee assignment, user login, CRM integration
-or engineering drawing interpretation. Make workflow automation and email notifications
-are configured separately in the connected scenario.
+or engineering drawing interpretation. New saved enquiries are sent to the connected
+Make webhook, which can trigger the configured email notification scenario.
 
 This is an academic proof of concept. Employees must verify AI-proposed information.
 """)
