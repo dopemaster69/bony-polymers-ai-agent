@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timezone
+
 import streamlit as st
 from google import genai
 from supabase import create_client
@@ -27,6 +29,15 @@ FLAG_FIELDS = [
     "conflicting_information",
     "clarification_questions",
 ]
+
+FLAG_LABELS = {
+    "missing_information": "Potentially missing information",
+    "ambiguities": "Ambiguities",
+    "conflicting_information": "Conflicting information",
+    "clarification_questions": "Suggested clarification questions",
+}
+
+STATUSES = ["Pending", "Under Review", "Completed"]
 
 INSTRUCTIONS = """
 You are an enquiry-structuring assistant for Bony Polymers, a B2B manufacturer.
@@ -60,13 +71,14 @@ Regards,
 Procurement Team
 """
 
+
 def get_supabase_client():
-    """Create a server-side Supabase client using Streamlit Secrets."""
     url = st.secrets.get("SUPABASE_URL", "")
     key = st.secrets.get("SUPABASE_KEY", "")
     if not url or not key:
         return None
     return create_client(url, key)
+
 
 def normalise_result(result):
     for key, _ in FIELDS:
@@ -77,27 +89,223 @@ def normalise_result(result):
             result[key] = [str(result[key])]
     return result
 
+
 def build_database_record(result, original_enquiry):
     record = {key: result.get(key, "Not provided") for key, _ in FIELDS}
     record["original_enquiry"] = original_enquiry
     for key in FLAG_FIELDS:
         record[key] = result.get(key, [])
+    record["status"] = "Pending"
+    # Retain the legacy field used by the earlier prototype.
     record["review_status"] = "Pending"
+    record["updated_at"] = datetime.now(timezone.utc).isoformat()
     return record
 
+
+def safe_text(value):
+    if value is None or value == "":
+        return "Not provided"
+    return str(value)
+
+
+def fetch_enquiries(db):
+    response = (
+        db.table("enquiries")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return response.data or []
+
+
+def update_enquiry(db, record_id, payload):
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+    db.table("enquiries").update(payload).eq("id", record_id).execute()
+
+
+def render_dashboard(db):
+    st.subheader("Enquiry management dashboard")
+    st.caption("Review, update and track enquiries saved in the Bony Polymers cloud database.")
+
+    try:
+        records = fetch_enquiries(db)
+    except Exception as exc:
+        st.error("Could not retrieve enquiries from Supabase.")
+        st.caption(f"{type(exc).__name__}: {exc}")
+        return
+
+    total = len(records)
+    counts = {status: sum(1 for r in records if r.get("status", "Pending") == status)
+              for status in STATUSES}
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total enquiries", total)
+    c2.metric("Pending", counts["Pending"])
+    c3.metric("Under review", counts["Under Review"])
+    c4.metric("Completed", counts["Completed"])
+
+    st.divider()
+    st.markdown("### Enquiry register")
+
+    search = st.text_input(
+        "Search by customer, product or enquiry details",
+        placeholder="Type a customer name or product..."
+    )
+    status_filter = st.selectbox("Filter by status", ["All statuses"] + STATUSES)
+
+    filtered = []
+    search_lower = search.strip().lower()
+    for record in records:
+        current_status = record.get("status") or "Pending"
+        searchable = " ".join([
+            safe_text(record.get("customer_name")),
+            safe_text(record.get("product_category")),
+            safe_text(record.get("application")),
+            safe_text(record.get("quantity")),
+            safe_text(record.get("enquiry_summary")),
+        ]).lower()
+        if status_filter != "All statuses" and current_status != status_filter:
+            continue
+        if search_lower and search_lower not in searchable:
+            continue
+        filtered.append(record)
+
+    st.caption(f"Showing {len(filtered)} of {total} enquiries")
+
+    if not filtered:
+        st.info("No enquiries match the selected filters.")
+        return
+
+    table_rows = []
+    for record in filtered:
+        created = record.get("created_at", "")
+        if created:
+            created = str(created)[:10]
+        table_rows.append({
+            "Customer": safe_text(record.get("customer_name")),
+            "Product": safe_text(record.get("product_category")),
+            "Quantity": safe_text(record.get("quantity")),
+            "Status": record.get("status") or "Pending",
+            "Date received": created or "Not available",
+        })
+    st.dataframe(table_rows, use_container_width=True, hide_index=True)
+
+    options = {
+        f"{safe_text(r.get('customer_name'))} | "
+        f"{safe_text(r.get('product_category'))} | "
+        f"{str(r.get('id'))[:8]}": r
+        for r in filtered
+    }
+    selected_label = st.selectbox("Select an enquiry to review", list(options.keys()))
+    selected = options[selected_label]
+
+    st.divider()
+    st.markdown("### Enquiry details")
+    st.caption(f"Database record ID: {selected.get('id')}")
+
+    original = selected.get("original_enquiry", "")
+    with st.expander("View original customer enquiry"):
+        st.text(original or "Original enquiry not available.")
+
+    with st.form("employee_review_form"):
+        st.markdown("**Extracted information – edit and verify before saving**")
+        edited = {}
+        left, right = st.columns(2)
+
+        for index, (key, label) in enumerate(FIELDS):
+            with (left if index % 2 == 0 else right):
+                current_value = safe_text(selected.get(key))
+                if key in ("enquiry_summary", "special_requirements"):
+                    edited[key] = st.text_area(
+                        label, value=current_value, height=90, key=f"dash_{selected['id']}_{key}"
+                    )
+                else:
+                    edited[key] = st.text_input(
+                        label, value=current_value, key=f"dash_{selected['id']}_{key}"
+                    )
+
+        st.markdown("**Enquiry handling**")
+        current_status = selected.get("status") or "Pending"
+        if current_status not in STATUSES:
+            current_status = "Pending"
+        status = st.selectbox(
+            "Enquiry status",
+            STATUSES,
+            index=STATUSES.index(current_status),
+            key=f"status_{selected['id']}",
+        )
+        assigned_to = st.text_input(
+            "Assigned employee / team",
+            value=selected.get("assigned_to") or "",
+            key=f"assignee_{selected['id']}",
+            placeholder="e.g. Sales Team",
+        )
+        employee_notes = st.text_area(
+            "Employee notes",
+            value=selected.get("employee_notes") or "",
+            key=f"notes_{selected['id']}",
+            height=90,
+        )
+
+        save_review = st.form_submit_button("Save employee review", type="primary")
+
+    if save_review:
+        payload = dict(edited)
+        payload.update({
+            "status": status,
+            "review_status": "Reviewed" if status == "Completed" else status,
+            "assigned_to": assigned_to.strip() or None,
+            "employee_notes": employee_notes.strip() or None,
+        })
+        if status == "Completed":
+            payload["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+        else:
+            payload["reviewed_at"] = None
+
+        try:
+            update_enquiry(db, selected["id"], payload)
+            st.success("Employee changes saved to Supabase.")
+            st.rerun()
+        except Exception as exc:
+            st.error("Could not save the employee review.")
+            st.caption(f"{type(exc).__name__}: {exc}")
+
+    st.divider()
+    st.markdown("### AI review flags")
+    flag_columns = st.columns(2)
+    for index, key in enumerate(FLAG_FIELDS):
+        with flag_columns[index % 2]:
+            st.markdown(f"**{FLAG_LABELS[key]}**")
+            values = selected.get(key) or []
+            if isinstance(values, str):
+                values = [values]
+            if values:
+                for item in values:
+                    st.write(f"• {item}")
+            else:
+                st.write("None flagged.")
+
+    st.warning(
+        "AI does not confirm manufacturing feasibility, select materials, approve "
+        "drawings or quality requirements, or prepare quotations."
+    )
+
+
 st.set_page_config(page_title=APP_NAME, page_icon="🏭", layout="wide")
+
 st.markdown("""
 <style>
 .stApp {background:#f7f9fc}
-.block-container {padding-top:1.5rem;max-width:1150px}
+.block-container {padding-top:1.5rem;max-width:1250px}
 .bp-banner {background:#17324d;padding:22px 26px;border-radius:14px;color:white;margin-bottom:18px}
 .bp-banner h1 {color:white;margin:0;font-size:1.8rem}
 .bp-banner p {color:#d8e4ee;margin:5px 0 0}
 </style>
 """, unsafe_allow_html=True)
+
 st.markdown(
     '<div class="bp-banner"><h1>BONY POLYMERS</h1>'
-    '<p>AI Enquiry Structuring & Gap-Flagging Assistant · Cloud Prototype v2</p></div>',
+    '<p>AI Enquiry Intelligence & Management · Cloud Prototype v3</p></div>',
     unsafe_allow_html=True,
 )
 st.caption(
@@ -128,7 +336,16 @@ with st.sidebar:
         st.error("Supabase connection setup needs checking.")
         st.caption(f"{type(exc).__name__}: {exc}")
 
-new_tab, demo_tab, about_tab = st.tabs(["New enquiry", "Demo scenarios", "About"])
+if supabase is None:
+    st.error("The application cannot access Supabase. Check SUPABASE_URL and SUPABASE_KEY in Streamlit Secrets.")
+    st.stop()
+
+dashboard_tab, new_tab, demo_tab, about_tab = st.tabs(
+    ["Enquiry dashboard", "New enquiry", "Demo scenarios", "About"]
+)
+
+with dashboard_tab:
+    render_dashboard(supabase)
 
 with new_tab:
     st.subheader("Submit a customer enquiry")
@@ -162,100 +379,45 @@ with new_tab:
                             },
                         )
                     result = normalise_result(json.loads(response.text))
-                    st.session_state["bp_result"] = result
-                    st.session_state["bp_original"] = enquiry
-                    st.session_state.pop("bp_reviewed", None)
-                    st.session_state.pop("bp_db_id", None)
+                    saved = supabase.table("enquiries").insert(
+                        build_database_record(result, enquiry)
+                    ).execute()
 
-                    # Save the original enquiry and AI extraction as a pending record.
-                    try:
-                        db = get_supabase_client()
-                        if db:
-                            saved = db.table("enquiries").insert(
-                                build_database_record(result, enquiry)
-                            ).execute()
-                            if saved.data:
-                                st.session_state["bp_db_id"] = saved.data[0]["id"]
-                                st.success("Analysis complete. Enquiry saved to the cloud database.")
-                            else:
-                                st.warning("Analysis complete, but the database did not return a saved record ID.")
-                        else:
-                            st.warning("Analysis complete. Supabase credentials are not configured, so this enquiry was not saved.")
-                    except Exception as db_exc:
-                        st.warning("Analysis complete, but saving to Supabase failed. The AI result is still available below.")
-                        st.caption(f"Database detail: {type(db_exc).__name__}: {db_exc}")
+                    if saved.data:
+                        st.session_state["bp_result"] = result
+                        st.session_state["bp_original"] = enquiry
+                        st.session_state["bp_db_id"] = saved.data[0]["id"]
+                        st.success("Analysis complete. Enquiry saved to the cloud database.")
+                    else:
+                        st.error("Analysis completed, but Supabase did not return a saved record.")
             except Exception as exc:
-                st.error("Analysis failed. Check the Gemini API key, model name, quota and app logs.")
+                st.error("Analysis or database saving failed.")
                 st.caption(f"Technical detail: {type(exc).__name__}: {exc}")
 
     if "bp_result" in st.session_state:
         result = st.session_state["bp_result"]
         st.divider()
         st.subheader("1. Extracted information")
-        st.info("AI-proposed values only. Edit and verify them against the original enquiry.")
-        edited = {}
+        st.info("AI-proposed values only. The saved record can be edited from the Enquiry dashboard.")
+
         left, right = st.columns(2)
-        for i, (key, label) in enumerate(FIELDS):
-            with (left if i % 2 == 0 else right):
-                value = str(result.get(key, "Not provided"))
-                if key in ("enquiry_summary", "special_requirements"):
-                    edited[key] = st.text_area(label, value, key="edit_" + key, height=90)
-                else:
-                    edited[key] = st.text_input(label, value, key="edit_" + key)
+        for index, (key, label) in enumerate(FIELDS):
+            with (left if index % 2 == 0 else right):
+                st.text_input(label, value=safe_text(result.get(key)), disabled=True)
 
         st.subheader("2. Review flags")
-        c1, c2 = st.columns(2)
-        groups = [
-            ("Potentially missing information", "missing_information"),
-            ("Ambiguities", "ambiguities"),
-            ("Conflicting information", "conflicting_information"),
-            ("Suggested clarification questions", "clarification_questions"),
-        ]
-        for i, (label, key) in enumerate(groups):
-            with (c1 if i % 2 == 0 else c2):
-                st.markdown("**" + label + "**")
-                if result[key]:
-                    for item in result[key]:
-                        st.write("• " + str(item))
+        columns = st.columns(2)
+        for index, key in enumerate(FLAG_FIELDS):
+            with columns[index % 2]:
+                st.markdown(f"**{FLAG_LABELS[key]}**")
+                values = result.get(key) or []
+                if values:
+                    for item in values:
+                        st.write(f"• {item}")
                 else:
                     st.write("None flagged.")
 
-        st.warning(
-            "AI does not confirm manufacturing feasibility, select materials, "
-            "approve drawings or quality requirements, or prepare quotations."
-        )
-
-        if st.button("Confirm employee review", type="primary"):
-            reviewed_record = {
-                "fields": edited,
-                "status": "Employee reviewed",
-                "original_enquiry": st.session_state.get("bp_original", ""),
-            }
-            try:
-                db = get_supabase_client()
-                db_id = st.session_state.get("bp_db_id")
-                if db and db_id:
-                    update_payload = dict(edited)
-                    update_payload["review_status"] = "Reviewed"
-                    update_payload["reviewed_fields"] = edited
-                    update_payload["reviewed_at"] = "now()"
-                    # Use a server timestamp generated by PostgreSQL.
-                    from datetime import datetime, timezone
-                    update_payload["reviewed_at"] = datetime.now(timezone.utc).isoformat()
-                    db.table("enquiries").update(update_payload).eq("id", db_id).execute()
-                    st.session_state["bp_reviewed"] = reviewed_record
-                    st.success("Employee review saved to Supabase.")
-                elif db:
-                    st.error("No database record ID was found for this enquiry. Analyse it again, then confirm review.")
-                else:
-                    st.error("Supabase is not configured. The review could not be saved.")
-            except Exception as db_exc:
-                st.error("The review could not be saved to Supabase.")
-                st.caption(f"Database detail: {type(db_exc).__name__}: {db_exc}")
-
-        if st.session_state.get("bp_reviewed"):
-            with st.expander("View reviewed record"):
-                st.json(st.session_state["bp_reviewed"])
+        st.info("To edit the extracted information or update its status, open this record in the Enquiry dashboard.")
 
 with demo_tab:
     st.subheader("Suggested test scenarios")
@@ -275,17 +437,13 @@ with demo_tab:
 with about_tab:
     st.subheader("Prototype scope")
     st.markdown("""
-**Included:** browser interface, Gemini extraction, missing-information and ambiguity
-flags, conflict detection, clarification questions, editable employee review,
-Supabase persistence and test cases.
+**Included:** Gemini enquiry extraction, missing-information and ambiguity flags,
+conflict detection, clarification questions, Supabase persistence, enquiry register,
+employee editing, assignment field and persistent status management.
 
-**Not yet included:** user login, automated assignment, notifications, reminders,
-CRM integration or engineering drawing interpretation.
+**Not yet included:** Make workflow automation, automatic assignment rules,
+email notifications, user login, CRM integration or engineering drawing interpretation.
 
-Enquiries are saved with a Pending status after AI analysis. Employee-reviewed
-fields and the Reviewed status are saved when an employee confirms the review.
+This is an academic proof of concept. Employees must verify AI-proposed information.
 """)
-    st.info(
-        "Use fictional or anonymised data. This is an academic proof of concept, "
-        "not a production system."
-    )
+    st.info("Use fictional or anonymised data. This is not a production system.")
