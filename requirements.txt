@@ -1,3 +1,4 @@
 streamlit>=1.40.0
 google-genai>=1.0.0
 supabase>=2.10.0
+streamlit>=1.40\ngoogle-genai>=1.0.0\nsupabase>=2.0.0\nrequests>=2.31.0\n
